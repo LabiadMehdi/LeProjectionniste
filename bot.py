@@ -762,8 +762,11 @@ async def avant_verification():
 # Genres de séries qu'on écarte : documentaire, infos, télé-réalité, feuilleton, talk-show
 GENRES_ECARTES = "99|10763|10764|10766|10767"
 
+# La période couverte par /prochainement et le récap du lundi, en jours
+DUREE_PROCHAINEMENT = 7
 
-# Les films qui sortent au cinéma en France dans les 30 prochains jours
+
+# Les films qui sortent au cinéma en France entre debut et fin
 async def films_du_mois(debut, fin):
     donnees = await appeler_tmdb("discover/movie", {
         "language": "fr-FR", "region": "FR", "with_release_type": "2|3",
@@ -777,14 +780,19 @@ async def films_du_mois(debut, fin):
         return film
 
     films = await asyncio.gather(*(avec_date_fr(f) for f in donnees["results"][:15]))
-    films = [f for f in films if f["jour"] and debut <= f["jour"] <= fin][:8]
+    # On écarte les films peu connus, sauf les films français (souvent peu notés à l'étranger)
+    films = [
+        f for f in films
+        if f["jour"] and debut <= f["jour"] <= fin
+        and (f.get("popularity", 0) >= 10 or f.get("original_language") == "fr")
+    ][:8]
     for film in films:
         film["media_type"] = "movie"
         film["type"] = "🎬 Film"
     return films
 
 
-# Les séries dont une nouvelle saison commence dans les 30 prochains jours
+# Les séries dont une nouvelle saison commence entre debut et fin
 async def series_du_mois(debut, fin):
     candidates = []
     for page in (1, 2, 3):
@@ -798,7 +806,12 @@ async def series_du_mois(debut, fin):
     async def premiere(serie):
         details = await appeler_tmdb(f"tv/{serie['id']}", {"language": "fr-FR"})
         prochain = details.get("next_episode_to_air")
-        if prochain and prochain["episode_number"] == 1 and debut <= (prochain.get("air_date") or "") <= fin:
+        if not prochain or prochain["episode_number"] != 1 or not debut <= (prochain.get("air_date") or "") <= fin:
+            return None
+        # On écarte les séries peu connues : peu de votes, sauf une nouvelle série
+        # populaire (avant sa sortie, personne n'a encore pu la noter)
+        nouvelle_et_attendue = prochain["season_number"] == 1 and serie.get("popularity", 0) >= 20
+        if details.get("vote_count", 0) >= 20 or nouvelle_et_attendue:
             serie["jour"] = prochain["air_date"]
             serie["saison"] = prochain["season_number"]
             return serie
@@ -814,13 +827,13 @@ async def series_du_mois(debut, fin):
     return series
 
 
-# Les jeux les plus attendus qui sortent dans les 30 prochains jours
+# Les jeux les plus attendus qui sortent entre debut et fin
 async def jeux_du_mois(debut, fin):
     secondes = lambda jour: int(datetime.fromisoformat(jour).replace(tzinfo=timezone.utc).timestamp())
     jeux = await appeler_igdb("games", (
         f"fields {CHAMPS_JEU}; "
         f"where first_release_date >= {secondes(debut)} & first_release_date < {secondes(fin) + 86400} "
-        f"& game_type = {TYPES_JEU}; sort hypes desc; limit 8;"
+        f"& game_type = {TYPES_JEU} & hypes >= 10; sort hypes desc; limit 8;"
     ))
     for jeu in jeux:
         normaliser_jeu(jeu)
@@ -828,16 +841,16 @@ async def jeux_du_mois(debut, fin):
     return jeux
 
 
-# Fabrique le message /prochainement : la liste du mois et un menu pour ouvrir une fiche
+# Fabrique le message /prochainement : la liste de la semaine et un menu pour ouvrir une fiche
 async def creer_prochainement():
     debut = date.today().isoformat()
-    fin = (date.today() + timedelta(days=30)).isoformat()
+    fin = (date.today() + timedelta(days=DUREE_PROCHAINEMENT)).isoformat()
     films, series, jeux = await asyncio.gather(
         films_du_mois(debut, fin), series_du_mois(debut, fin), jeux_du_mois(debut, fin)
     )
 
     carte = discord.ui.Container(accent_colour=discord.Color.gold())
-    carte.add_item(discord.ui.TextDisplay(f"## 📅 Prochainement\nDu {date_fr(debut)} au {date_fr(fin)}"))
+    carte.add_item(discord.ui.TextDisplay(f"## 📅 Les sorties de la semaine\nDu {date_fr(debut)} au {date_fr(fin)}"))
 
     rubriques = [
         ("🎬 Au cinéma", films, lambda f: ""),
@@ -886,7 +899,7 @@ class MenuVoirFiche(discord.ui.DynamicItem[discord.ui.Select], template=r"voir")
         await interaction.followup.send(view=await creer_fiche(titre))
 
 
-# Chaque lundi à 9 h : poste la liste du mois dans le salon
+# Chaque lundi à 9 h : poste la liste de la semaine dans le salon
 @tasks.loop(time=heure(9, 0, tzinfo=ZoneInfo("Europe/Paris")))
 async def recap_du_lundi():
     if datetime.now(ZoneInfo("Europe/Paris")).weekday() != 0:
@@ -1024,7 +1037,7 @@ async def repondre(interaction, resultats, titre):
     await interaction.followup.send(view=await creer_fiche(resultats[0], options_menu(resultats)))
 
 
-@tree.command(name="prochainement", description="Les sorties des 30 prochains jours")
+@tree.command(name="prochainement", description="Les sorties des 7 prochains jours")
 async def prochainement(interaction: discord.Interaction):
     await interaction.response.defer()
     await interaction.followup.send(view=await creer_prochainement())

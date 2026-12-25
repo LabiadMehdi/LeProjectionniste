@@ -18,7 +18,7 @@ des films, séries et jeux.
   genres, note, trailer ; résumé en anglais)
 
 ## Plus tard
-- [x] `/prochainement` : sorties des 30 prochains jours (cinéma en France,
+- [x] `/prochainement` : sorties des 7 prochains jours (cinéma en France,
   nouvelles saisons, jeux), et récap posté chaque lundi à 9 h
 - [x] Bouton 🔔 Suivre sur les fiches : mention dans le salon le jour de la
   sortie (films, jeux) ou de chaque nouvelle saison (séries) ; `/suivis`
