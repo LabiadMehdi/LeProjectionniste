@@ -1,8 +1,11 @@
 import os
-from datetime import date
+import sqlite3
+from datetime import date, timedelta
+
 import aiohttp
 import discord
 from discord import app_commands
+from discord.ext import tasks
 from dotenv import load_dotenv
 
 # ---------- 1. Configuration ----------
@@ -10,6 +13,19 @@ from dotenv import load_dotenv
 load_dotenv()
 token = os.environ["DISCORD_TOKEN"]
 tmdb_token = os.environ["TMDB_TOKEN"]
+salon_trailers = int(os.environ["SALON_TRAILERS"])
+
+# Les listes TMDB à surveiller : (chemin, type de titre)
+LISTES = [
+    ("movie/upcoming", "movie"),      # films bientôt au cinéma
+    ("movie/now_playing", "movie"),   # films à l'affiche
+    ("trending/tv/week", "tv"),       # séries populaires cette semaine
+]
+
+# La base qui retient ce qui a déjà été vu ou posté
+base = sqlite3.connect("trailers.db")
+base.execute("CREATE TABLE IF NOT EXISTS videos_vues (id TEXT PRIMARY KEY)")
+base.execute("CREATE TABLE IF NOT EXISTS titres_postes (id TEXT PRIMARY KEY, jour TEXT)")
 
 bot = discord.Client(intents=discord.Intents.default())
 tree = app_commands.CommandTree(bot)
@@ -110,7 +126,95 @@ def trouver_rythme(episodes):
     return "Irrégulier"
 
 
-# ---------- 4. Commandes ----------
+# ---------- 4. Trailers automatiques ----------
+
+# Renvoie les trailers en VO récents et jamais vus d'un film ou d'une série
+async def nouveaux_trailers(type_titre, titre):
+    langue = titre["original_language"]
+    donnees = await appeler_tmdb(
+        f"{type_titre}/{titre['id']}/videos", {"include_video_language": langue}
+    )
+    limite = (date.today() - timedelta(days=7)).isoformat()
+
+    trailers = []
+    for video in donnees.get("results", []):
+        if video["type"] != "Trailer" or video["site"] != "YouTube":
+            continue
+        if video["iso_639_1"] != langue:
+            continue
+        if video["published_at"][:10] < limite:
+            continue
+        if base.execute("SELECT 1 FROM videos_vues WHERE id = ?", (video["key"],)).fetchone():
+            continue
+        trailers.append(video)
+    return trailers
+
+
+# Fabrique le message : titre et résumé en français, puis le lien du trailer
+def creer_message(titre, video):
+    nom = titre.get("title") or titre.get("name")
+    texte = f"🎬 **{nom}**"
+    if titre.get("release_date"):
+        texte += f" · au cinéma le {date.fromisoformat(titre['release_date']):%d/%m/%Y}"
+    if titre.get("overview"):
+        texte += f"\n> {titre['overview']}"
+    return f"{texte}\nhttps://www.youtube.com/watch?v={video['key']}"
+
+
+# Toutes les 30 minutes : poste les nouveaux trailers
+@tasks.loop(minutes=30)
+async def verifier_trailers():
+    salon = bot.get_channel(salon_trailers)
+
+    # Base vide = premier lancement : on note tout sans rien poster
+    premier_tour = base.execute("SELECT COUNT(*) FROM videos_vues").fetchone()[0] == 0
+
+    for chemin, type_titre in LISTES:
+        try:
+            liste = await appeler_tmdb(chemin, {"language": "fr-FR", "region": "FR"})
+        except Exception as erreur:
+            print(f"Liste {chemin} illisible : {erreur}")
+            continue
+
+        for titre in liste.get("results", []):
+            try:
+                trailers = await nouveaux_trailers(type_titre, titre)
+                if not trailers:
+                    continue
+
+                # On note toutes ces vidéos comme vues, même celles qu'on ne poste pas
+                for video in trailers:
+                    base.execute("INSERT OR IGNORE INTO videos_vues (id) VALUES (?)", (video["key"],))
+                base.commit()
+
+                # Un seul trailer par titre tous les 2 jours (évite le même trailer posté par deux studios)
+                cle = f"{type_titre}-{titre['id']}"
+                ligne = base.execute("SELECT jour FROM titres_postes WHERE id = ?", (cle,)).fetchone()
+                if ligne and date.today() - date.fromisoformat(ligne[0]) < timedelta(days=2):
+                    continue
+
+                # On prend le plus récent, en préférant les officiels
+                trailers.sort(key=lambda v: (v["official"], v["published_at"]), reverse=True)
+                choisi = trailers[0]
+
+                if not premier_tour:
+                    await salon.send(creer_message(titre, choisi))
+                base.execute(
+                    "INSERT OR REPLACE INTO titres_postes (id, jour) VALUES (?, ?)",
+                    (cle, date.today().isoformat()),
+                )
+                base.commit()
+            except Exception as erreur:
+                print(f"Erreur sur {titre.get('title') or titre.get('name')} : {erreur}")
+
+
+# Attend que le bot soit connecté avant le premier tour
+@verifier_trailers.before_loop
+async def avant_verification():
+    await bot.wait_until_ready()
+
+
+# ---------- 5. Commandes ----------
 
 @tree.command(name="ping", description="Teste si le bot répond")
 async def ping(interaction: discord.Interaction):
@@ -168,12 +272,13 @@ async def serie(interaction: discord.Interaction, titre: str):
     await interaction.response.send_message(embed=carte)
 
 
-# ---------- 5. Démarrage ----------
+# ---------- 6. Démarrage ----------
 
 # Envoie la liste des commandes à Discord
 @bot.event
 async def setup_hook():
     await tree.sync()
+    verifier_trailers.start()
 
 
 @bot.event

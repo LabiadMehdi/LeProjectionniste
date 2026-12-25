@@ -5,9 +5,10 @@ des films, séries et jeux.
 
 ## V1 : films et séries
 - [x] Le bot se connecte et répond à `/ping`
-- [ ] Poste automatiquement les nouveaux trailers dans un salon dédié
-- [ ] `/sortie <titre>` : date de sortie
-- [ ] `/serie <titre>` : nombre d'épisodes, rythme, prochain épisode
+- [x] Poste automatiquement les nouveaux trailers dans un salon dédié
+  (VO, avec titre et résumé en français)
+- [x] `/sortie <titre>` : date de sortie
+- [x] `/serie <titre>` : nombre d'épisodes, rythme, prochain épisode
 
 ## V2 : jeux
 - [ ] Trailers de jeux
@@ -20,5 +21,5 @@ des films, séries et jeux.
 - [ ] Réglages admin : salon, catégories, rôles à mentionner
 
 ## Technique
-Python, discord.py, SQLite, API TMDB (films et séries), IGDB (jeux),
-flux RSS YouTube (trailers)
+Python, discord.py, SQLite, API TMDB (films, séries et leurs trailers),
+IGDB (jeux)
