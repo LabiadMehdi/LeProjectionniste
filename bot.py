@@ -1,27 +1,44 @@
 import os
-import discord
+
 import aiohttp
+import discord
 from discord import app_commands
 from dotenv import load_dotenv
+
+# ---------- 1. Configuration ----------
 
 load_dotenv()
 token = os.environ["DISCORD_TOKEN"]
 tmdb_token = os.environ["TMDB_TOKEN"]
 
-async def chercher_films(titre: str):
+bot = discord.Client(intents=discord.Intents.default())
+tree = app_commands.CommandTree(bot)
+
+
+# ---------- 2. Demandes à TMDB ----------
+
+# Envoie une demande à TMDB et renvoie la réponse sous forme de dictionnaire
+async def appeler_tmdb(chemin, params):
     async with aiohttp.ClientSession() as session:
         async with session.get(
-            "https://api.themoviedb.org/3/search/multi",
-            params={"query": titre, "language": "fr-FR"},
+            f"https://api.themoviedb.org/3/{chemin}",
+            params=params,
             headers={"Authorization": f"Bearer {tmdb_token}"},
         ) as reponse:
-            donnees = await reponse.json()
-        resultats = []
+            return await reponse.json()
+
+
+# Cherche les films et les séries, et renvoie les 5 premiers
+async def chercher_films(titre):
+    donnees = await appeler_tmdb("search/multi", {"query": titre, "language": "fr-FR"})
+
+    resultats = []
     for r in donnees["results"]:
         if r["media_type"] == "movie":
             r["type"] = "🎬 Film"
             resultats.append(r)
         elif r["media_type"] == "tv":
+            # On donne aux séries les mêmes noms de champs qu'aux films
             r["type"] = "📺 Série"
             r["title"] = r["name"]
             r["release_date"] = r.get("first_air_date")
@@ -29,19 +46,17 @@ async def chercher_films(titre: str):
 
     return resultats[:5]
 
-bot = discord.Client(intents=discord.Intents.default())
-tree = app_commands.CommandTree(bot)
 
-@tree.command(name="ping", description="Teste si le bot répond")
-async def ping(interaction: discord.Interaction):
-    await interaction.response.send_message("Pong !")
+# ---------- 3. Affichage ----------
 
+# Fabrique la carte d'un film ou d'une série
 def creer_carte(film):
     carte = discord.Embed(
         title=film["title"],
         description=film.get("overview") or "Pas de résumé disponible.",
         color=discord.Color.gold(),
     )
+    carte.add_field(name="Type", value=film["type"])
     carte.add_field(name="📅 Sortie", value=film.get("release_date") or "Inconnue")
     carte.add_field(name="⭐ Note", value=f"{film.get('vote_average', 0):.1f}/10")
 
@@ -52,6 +67,8 @@ def creer_carte(film):
 
     return carte
 
+
+# Le menu déroulant sous la carte
 class MenuFilms(discord.ui.Select):
     def __init__(self, films):
         options = []
@@ -63,9 +80,18 @@ class MenuFilms(discord.ui.Select):
         super().__init__(placeholder="Pas le bon titre ?", options=options)
         self.films = films
 
+    # Appelée quand quelqu'un choisit une ligne du menu
     async def callback(self, interaction: discord.Interaction):
         film = self.films[int(self.values[0])]
         await interaction.response.edit_message(embed=creer_carte(film))
+
+
+# ---------- 4. Commandes ----------
+
+@tree.command(name="ping", description="Teste si le bot répond")
+async def ping(interaction: discord.Interaction):
+    await interaction.response.send_message("Pong !")
+
 
 @tree.command(name="sortie", description="Donne la date de sortie d'un titre")
 async def sortie(interaction: discord.Interaction, titre: str):
@@ -79,12 +105,47 @@ async def sortie(interaction: discord.Interaction, titre: str):
     vue.add_item(MenuFilms(films))
     await interaction.response.send_message(embed=creer_carte(films[0]), view=vue)
 
+
+@tree.command(name="serie", description="Donne les épisodes d'une série")
+async def serie(interaction: discord.Interaction, titre: str):
+    # Première demande : trouver le numéro (id) de la série
+    recherche = await appeler_tmdb("search/tv", {"query": titre, "language": "fr-FR"})
+
+    if not recherche["results"]:
+        await interaction.response.send_message(f"Aucune série pour « {titre} ».")
+        return
+
+    # Deuxième demande : récupérer sa fiche complète
+    id_serie = recherche["results"][0]["id"]
+    fiche = await appeler_tmdb(f"tv/{id_serie}", {"language": "fr-FR"})
+
+    prochain = fiche.get("next_episode_to_air")
+    if prochain:
+        texte = f"S{prochain['season_number']}E{prochain['episode_number']} le {prochain['air_date']}"
+    else:
+        texte = "Aucun annoncé"
+
+    carte = discord.Embed(title=fiche["name"], color=discord.Color.gold())
+    carte.add_field(name="Saisons", value=fiche["number_of_seasons"])
+    carte.add_field(name="Épisodes", value=fiche["number_of_episodes"])
+    carte.add_field(name="Prochain épisode", value=texte)
+    if fiche.get("poster_path"):
+        carte.set_thumbnail(url=f"https://image.tmdb.org/t/p/w342{fiche['poster_path']}")
+
+    await interaction.response.send_message(embed=carte)
+
+
+# ---------- 5. Démarrage ----------
+
+# Envoie la liste des commandes à Discord
 @bot.event
 async def setup_hook():
     await tree.sync()
 
+
 @bot.event
 async def on_ready():
     print(f"Connecté en tant que {bot.user}")
+
 
 bot.run(token)
