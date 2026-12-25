@@ -11,12 +11,23 @@ tmdb_token = os.environ["TMDB_TOKEN"]
 async def chercher_films(titre: str):
     async with aiohttp.ClientSession() as session:
         async with session.get(
-            "https://api.themoviedb.org/3/search/movie",
+            "https://api.themoviedb.org/3/search/multi",
             params={"query": titre, "language": "fr-FR"},
             headers={"Authorization": f"Bearer {tmdb_token}"},
         ) as reponse:
             donnees = await reponse.json()
-    return donnees["results"][:5]
+        resultats = []
+    for r in donnees["results"]:
+        if r["media_type"] == "movie":
+            r["type"] = "🎬 Film"
+            resultats.append(r)
+        elif r["media_type"] == "tv":
+            r["type"] = "📺 Série"
+            r["title"] = r["name"]
+            r["release_date"] = r.get("first_air_date")
+            resultats.append(r)
+
+    return resultats[:5]
 
 bot = discord.Client(intents=discord.Intents.default())
 tree = app_commands.CommandTree(bot)
@@ -46,10 +57,10 @@ class MenuFilms(discord.ui.Select):
         options = []
         for i, film in enumerate(films):
             annee = (film.get("release_date") or "?")[:4]
-            nom = f"{film['title']} ({annee})"
+            nom = f"{film['type'][0]} {film['title']} ({annee})"
             options.append(discord.SelectOption(label=nom[:100], value=str(i)))
 
-        super().__init__(placeholder="Pas le bon film ?", options=options)
+        super().__init__(placeholder="Pas le bon titre ?", options=options)
         self.films = films
 
     async def callback(self, interaction: discord.Interaction):
@@ -61,7 +72,7 @@ async def sortie(interaction: discord.Interaction, titre: str):
     films = await chercher_films(titre)
 
     if not films:
-        await interaction.response.send_message("Aucun film trouvé.")
+        await interaction.response.send_message(f"Aucun résultat pour « {titre} ».")
         return
 
     vue = discord.ui.View()
