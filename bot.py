@@ -63,28 +63,116 @@ async def chercher_films(titre):
     return resultats[:5]
 
 
+# Récupère la fiche complète d'un film ou d'une série, avec casting et vidéos
+async def charger_details(film):
+    type_titre = film["media_type"]
+    langue = film.get("original_language", "en")
+    return await appeler_tmdb(f"{type_titre}/{film['id']}", {
+        "language": "fr-FR",
+        "append_to_response": "credits,videos",
+        "include_video_language": f"{langue},en",
+    })
+
+
+# Choisit le trailer en VO le plus récent (officiel de préférence).
+# Renvoie son identifiant YouTube, ou None
+def trouver_trailer(details):
+    langue = details.get("original_language")
+    trailers = []
+    for video in details["videos"]["results"]:
+        if video["type"] == "Trailer" and video["site"] == "YouTube":
+            trailers.append(video)
+    if not trailers:
+        return None
+
+    trailers.sort(
+        key=lambda v: (v["iso_639_1"] == langue, v["official"], v["published_at"]),
+        reverse=True,
+    )
+    return trailers[0]["key"]
+
+
+# L'image d'aperçu du trailer : la grande version si YouTube l'a, sinon la moyenne
+async def image_trailer(cle):
+    grande = f"https://img.youtube.com/vi/{cle}/maxresdefault.jpg"
+    async with aiohttp.ClientSession() as session:
+        async with session.head(grande) as reponse:
+            if reponse.status == 200:
+                return grande
+    return f"https://img.youtube.com/vi/{cle}/hqdefault.jpg"
+
+
 # ---------- 3. Affichage ----------
 
-# Fabrique la carte d'un film ou d'une série
-def creer_carte(film):
-    carte = discord.Embed(
-        title=film["title"],
-        description=film.get("overview") or "Pas de résumé disponible.",
-        color=discord.Color.gold(),
-    )
-    carte.add_field(name="Type", value=film["type"])
-    carte.add_field(name="📅 Sortie", value=film.get("release_date") or "Inconnue")
-    carte.add_field(name="⭐ Note", value=f"{film.get('vote_average', 0):.1f}/10")
+# Fabrique la fiche d'un film ou d'une série : la carte, le bouton trailer et le menu
+async def creer_fiche(film, films):
+    details = await charger_details(film)
+    equipe = details.get("credits", {})
 
+    # Première ligne : type, date de sortie, note
+    sortie = film.get("release_date")
+    sortie = date.fromisoformat(sortie).strftime("%d/%m/%Y") if sortie else "date inconnue"
+    lignes = [f"{film['type']} · 📅 {sortie} · ⭐ {film.get('vote_average', 0):.1f}/10"]
+
+    # Deuxième ligne : durée et genres
+    infos = []
+    if details.get("runtime"):
+        heures, minutes = divmod(details["runtime"], 60)
+        infos.append(f"⏱️ {heures} h {minutes:02d}")
+    elif details.get("episode_run_time"):
+        infos.append(f"⏱️ {details['episode_run_time'][0]} min / épisode")
+    genres = [g["name"] for g in details.get("genres", [])][:2]
+    if genres:
+        infos.append(f"🎭 {', '.join(genres)}")
+    if infos:
+        lignes.append(" · ".join(infos))
+
+    # Réalisateur pour un film, créateur pour une série
+    if film["media_type"] == "movie":
+        noms = [p["name"] for p in equipe.get("crew", []) if p["job"] == "Director"][:2]
+    else:
+        noms = [p["name"] for p in details.get("created_by", [])][:2]
+    if noms:
+        lignes.append(f"🎥 {', '.join(noms)}")
+
+    acteurs = [p["name"] for p in equipe.get("cast", [])][:3]
+    if acteurs:
+        lignes.append(f"👥 {', '.join(acteurs)}")
+
+    # Le haut de la carte : titre et résumé, avec l'affiche à droite
+    haut = f"## {film['title']}\n{film.get('overview') or 'Pas de résumé disponible.'}"
     if film.get("poster_path"):
-        carte.set_thumbnail(url=f"https://image.tmdb.org/t/p/w342{film['poster_path']}")
-    if film.get("backdrop_path"):
-        carte.set_image(url=f"https://image.tmdb.org/t/p/w780{film['backdrop_path']}")
+        affiche = discord.ui.Thumbnail(f"https://image.tmdb.org/t/p/w342{film['poster_path']}")
+        carte = discord.ui.Container(discord.ui.Section(haut, accessory=affiche))
+    else:
+        carte = discord.ui.Container(discord.ui.TextDisplay(haut))
+    carte.accent_colour = discord.Color.gold()
+    carte.add_item(discord.ui.TextDisplay("\n".join(lignes)))
 
-    return carte
+    # En bas : l'aperçu du trailer et son bouton, sinon l'image du film
+    cle = trouver_trailer(details)
+    if cle:
+        image = await image_trailer(cle)
+        carte.add_item(discord.ui.MediaGallery(discord.MediaGalleryItem(image)))
+        carte.add_item(discord.ui.ActionRow(BoutonTrailer(cle)))
+    elif film.get("backdrop_path"):
+        image = f"https://image.tmdb.org/t/p/w780{film['backdrop_path']}"
+        carte.add_item(discord.ui.MediaGallery(discord.MediaGalleryItem(image)))
+
+    carte.add_item(discord.ui.ActionRow(MenuFilms(films)))
+
+    fiche = discord.ui.LayoutView(timeout=None)
+    fiche.add_item(carte)
+    return fiche
 
 
-# Le menu déroulant sous la carte
+# Le bouton qui ouvre le trailer sur YouTube
+class BoutonTrailer(discord.ui.Button):
+    def __init__(self, cle):
+        super().__init__(label="Voir le trailer", emoji="▶️", url=f"https://www.youtube.com/watch?v={cle}")
+
+
+# Le menu déroulant en bas de la carte
 class MenuFilms(discord.ui.Select):
     def __init__(self, films):
         options = []
@@ -99,7 +187,7 @@ class MenuFilms(discord.ui.Select):
     # Appelée quand quelqu'un choisit une ligne du menu
     async def callback(self, interaction: discord.Interaction):
         film = self.films[int(self.values[0])]
-        await interaction.response.edit_message(embed=creer_carte(film))
+        await interaction.response.edit_message(view=await creer_fiche(film, self.films))
 
 
 # Déduit le rythme à partir des dates des épisodes
@@ -221,17 +309,15 @@ async def ping(interaction: discord.Interaction):
     await interaction.response.send_message("Pong !")
 
 
-@tree.command(name="sortie", description="Donne la date de sortie d'un titre")
-async def sortie(interaction: discord.Interaction, titre: str):
+@tree.command(name="info", description="Donne la fiche d'un film ou d'une série")
+async def info(interaction: discord.Interaction, titre: str):
     films = await chercher_films(titre)
 
     if not films:
         await interaction.response.send_message(f"Aucun résultat pour « {titre} ».")
         return
 
-    vue = discord.ui.View()
-    vue.add_item(MenuFilms(films))
-    await interaction.response.send_message(embed=creer_carte(films[0]), view=vue)
+    await interaction.response.send_message(view=await creer_fiche(films[0], films))
 
 
 @tree.command(name="serie", description="Donne les épisodes d'une série")
