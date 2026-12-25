@@ -7,16 +7,17 @@ des films, séries et jeux.
 - [x] Le bot se connecte et répond à `/ping`
 - [x] Poste automatiquement les nouveaux trailers dans un salon dédié
   (VO, avec titre et résumé en français)
-- [x] `/info <titre>` : fiche d'un film ou d'une série (sortie, durée,
-  genres, réalisation, casting, trailer)
-- [x] `/serie <titre>` : nombre d'épisodes, rythme, prochain épisode
+- [x] `/film <titre>` : fiche d'un film (sortie, durée, genres,
+  réalisation, casting, trailer)
+- [x] `/serie <titre>` : fiche d'une série, avec saisons, épisodes,
+  prochain épisode et rythme
 
 ## V2 : jeux
-- [ ] Trailers de jeux
-- [ ] `/info` pour les jeux
+- [x] Trailers de jeux (jeux attendus des 6 prochains mois)
+- [x] `/jeu <titre>` : fiche d'un jeu (sortie, plateformes, studio,
+  genres, note, trailer ; résumé en anglais)
 
 ## Plus tard
-- [ ] `/trailer <titre>`
 - [ ] `/prochainement`
 - [ ] `/suivre <titre>` et rappels le jour de la sortie
 - [ ] Réglages admin : salon, catégories, rôles à mentionner
