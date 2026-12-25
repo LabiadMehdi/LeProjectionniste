@@ -23,7 +23,8 @@ des films, séries et jeux.
 - [x] Bouton 🔔 Suivre sur les fiches : mention dans le salon le jour de la
   sortie (films, jeux) ou de chaque nouvelle saison (séries) ; `/suivis`
   pour voir et retirer ses titres
-- [ ] Réglages admin : salon, catégories, rôles à mentionner
+- [x] Bouton 🔍 Similaires sur les fiches (recommandations TMDB / IGDB)
+- [x] Réactions 🔥 / 😴 sous chaque trailer posté
 
 ## Technique
 Python, discord.py, SQLite, API TMDB (films, séries et leurs trailers),

@@ -232,7 +232,7 @@ async def image_trailer(cle):
 # Assemble une fiche, la même pour un film, une série ou un jeu :
 # titre et résumé avec l'affiche à droite, les infos, puis le trailer
 # (ou une image si pas de trailer), et enfin le menu "Pas le bon titre ?"
-async def assembler_fiche(titre, resume, affiche, lignes, image, cle_trailer, menu, suivre=None):
+async def assembler_fiche(titre, resume, affiche, lignes, image, cle_trailer, menu, suivre, similaires):
     haut = f"## {titre}\n{resume}"
     if affiche:
         carte = discord.ui.Container(discord.ui.Section(haut, accessory=discord.ui.Thumbnail(affiche)))
@@ -252,6 +252,7 @@ async def assembler_fiche(titre, resume, affiche, lignes, image, cle_trailer, me
         boutons.append(BoutonTrailer(cle_trailer))
     if suivre:
         boutons.append(suivre)
+    boutons.append(similaires)
     if boutons:
         carte.add_item(discord.ui.ActionRow(*boutons))
 
@@ -340,6 +341,7 @@ async def fiche_tmdb(film, films):
         trouver_trailer(details),
         MenuChoix(films, fiche_tmdb) if len(films) > 1 else None,
         suivre,
+        BoutonSimilaires(film),
     )
 
 
@@ -384,7 +386,7 @@ async def fiche_jeu(jeu, jeux):
 
     return await assembler_fiche(
         jeu["title"], resume, affiche, lignes, image, trailer_jeu(jeu),
-        MenuChoix(jeux, fiche_jeu) if len(jeux) > 1 else None, suivre
+        MenuChoix(jeux, fiche_jeu) if len(jeux) > 1 else None, suivre, BoutonSimilaires(jeu)
     )
 
 
@@ -420,6 +422,72 @@ class BoutonSuivre(discord.ui.Button):
         base.commit()
         # Message visible seulement par la personne qui a cliqué
         await interaction.response.send_message(texte, ephemeral=True)
+
+
+# Trouve jusqu'à 8 titres similaires à un film, une série ou un jeu
+async def chercher_similaires(titre):
+    if titre["type"] == "🎮 Jeu":
+        jeu = await appeler_igdb("games", f"fields similar_games; where id = {titre['id']};")
+        ids = jeu[0].get("similar_games", []) if jeu else []
+        if not ids:
+            return []
+        liste = ", ".join(str(i) for i in ids)
+        jeux = await appeler_igdb(
+            "games", f"fields {CHAMPS_JEU}; where id = ({liste}) & game_type = {TYPES_JEU}; limit 20;"
+        )
+        jeux.sort(key=lambda j: j.get("total_rating_count", 0), reverse=True)
+        for jeu in jeux:
+            normaliser_jeu(jeu)
+        return jeux[:8]
+
+    # Films et séries : les recommandations TMDB, ou à défaut les titres "proches"
+    type_titre = titre["media_type"]
+    resultats = []
+    for chemin in ("recommendations", "similar"):
+        donnees = await appeler_tmdb(f"{type_titre}/{titre['id']}/{chemin}", {"language": "fr-FR"})
+        resultats = donnees.get("results", [])
+        if resultats:
+            break
+    for r in resultats:
+        r["media_type"] = type_titre
+        if type_titre == "movie":
+            r["type"] = "🎬 Film"
+        else:
+            r["type"] = "📺 Série"
+            r["title"] = r["name"]
+            r["release_date"] = r.get("first_air_date")
+    return resultats[:8]
+
+
+# Le bouton qui poste la liste des titres similaires
+class BoutonSimilaires(discord.ui.Button):
+    def __init__(self, titre):
+        super().__init__(label="Similaires", emoji="🔍", style=discord.ButtonStyle.secondary)
+        self.titre = titre
+
+    async def callback(self, interaction: discord.Interaction):
+        await interaction.response.defer()
+        similaires = await chercher_similaires(self.titre)
+        if not similaires:
+            await interaction.followup.send(f"Pas de titre similaire trouvé pour **{self.titre['title']}**.", ephemeral=True)
+            return
+
+        lignes = []
+        for r in similaires:
+            ligne = f"**{r['title']}** ({(r.get('release_date') or '?')[:4]})"
+            note = r.get("vote_average") or (r.get("total_rating", 0) / 10)
+            if note:
+                ligne += f" · ⭐ {note:.1f}"
+            lignes.append(ligne)
+
+        carte = discord.ui.Container(accent_colour=discord.Color.gold())
+        carte.add_item(discord.ui.TextDisplay(
+            f"## 🔍 Si tu as aimé {self.titre['title']}\n" + "\n".join(lignes)
+        ))
+        carte.add_item(discord.ui.ActionRow(MenuVoirFiche(similaires)))
+        vue = discord.ui.LayoutView(timeout=None)
+        vue.add_item(carte)
+        await interaction.followup.send(view=vue)
 
 
 # Le menu "Pas le bon titre ?" en bas de la fiche.
@@ -542,6 +610,16 @@ def message_jeu(jeu, id_video):
     return f"{texte}\nhttps://www.youtube.com/watch?v={id_video}"
 
 
+# Poste un trailer et ajoute les réactions pour que le serveur vote
+async def poster_trailer(salon, texte):
+    message = await salon.send(texte)
+    try:
+        await message.add_reaction("🔥")
+        await message.add_reaction("😴")
+    except discord.Forbidden:
+        print("Le bot n'a pas le droit d'ajouter des réactions dans ce salon")
+
+
 # Les films et les séries
 async def verifier_films(salon):
     # Base vide = premier lancement : on note tout sans rien poster
@@ -570,7 +648,7 @@ async def verifier_films(salon):
                 # On prend le plus récent, en préférant les officiels
                 trailers.sort(key=lambda v: (v["official"], v["published_at"]), reverse=True)
                 if not premier_tour:
-                    await salon.send(message_tmdb(titre, trailers[0]))
+                    await poster_trailer(salon, message_tmdb(titre, trailers[0]))
                 noter_poste(cle)
             except Exception as erreur:
                 print(f"Erreur sur {titre.get('title') or titre.get('name')} : {erreur}")
@@ -608,7 +686,7 @@ async def verifier_jeux(salon):
 
             # Le plus récent : celui avec le plus grand numéro (id)
             choisi = max(trailers, key=lambda v: v["id"])
-            await salon.send(message_jeu(jeu, choisi["video_id"]))
+            await poster_trailer(salon, message_jeu(jeu, choisi["video_id"]))
             noter_poste(cle)
         except Exception as erreur:
             print(f"Erreur sur {jeu.get('name')} : {erreur}")
@@ -733,15 +811,15 @@ async def creer_prochainement():
     if not tous:
         carte.add_item(discord.ui.TextDisplay("Rien de prévu pour l'instant."))
     else:
-        carte.add_item(discord.ui.ActionRow(MenuFicheDuMois(tous)))
+        carte.add_item(discord.ui.ActionRow(MenuVoirFiche(tous)))
 
     vue = discord.ui.LayoutView(timeout=None)
     vue.add_item(carte)
     return vue
 
 
-# Le menu de /prochainement : choisir un titre poste sa fiche
-class MenuFicheDuMois(discord.ui.Select):
+# Le menu "Voir une fiche…" (prochainement, similaires) : choisir un titre poste sa fiche
+class MenuVoirFiche(discord.ui.Select):
     def __init__(self, resultats):
         options = []
         for i, r in enumerate(resultats[:25]):
