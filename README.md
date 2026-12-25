@@ -18,8 +18,11 @@ des films, séries et jeux.
   genres, note, trailer ; résumé en anglais)
 
 ## Plus tard
-- [ ] `/prochainement`
-- [ ] `/suivre <titre>` et rappels le jour de la sortie
+- [x] `/prochainement` : sorties des 30 prochains jours (cinéma en France,
+  nouvelles saisons, jeux), et récap posté chaque lundi à 9 h
+- [x] Bouton 🔔 Suivre sur les fiches : mention dans le salon le jour de la
+  sortie (films, jeux) ou de chaque nouvelle saison (séries) ; `/suivis`
+  pour voir et retirer ses titres
 - [ ] Réglages admin : salon, catégories, rôles à mentionner
 
 ## Technique

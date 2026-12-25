@@ -1,7 +1,10 @@
+import asyncio
 import os
 import sqlite3
 import time
 from datetime import date, datetime, timedelta, timezone
+from datetime import time as heure
+from zoneinfo import ZoneInfo
 
 import aiohttp
 import discord
@@ -34,6 +37,13 @@ base = sqlite3.connect("trailers.db")
 base.execute("CREATE TABLE IF NOT EXISTS videos_vues (id TEXT PRIMARY KEY)")
 base.execute("CREATE TABLE IF NOT EXISTS titres_postes (id TEXT PRIMARY KEY, jour TEXT)")
 base.execute("CREATE TABLE IF NOT EXISTS jeux_suivis (id TEXT PRIMARY KEY)")
+# Qui suit quoi : cle = "movie-123", "tv-456" ou "game-789"
+base.execute(
+    "CREATE TABLE IF NOT EXISTS suivis (utilisateur INTEGER, cle TEXT, nom TEXT,"
+    " PRIMARY KEY (utilisateur, cle))"
+)
+# Les rappels déjà envoyés : quoi = la date de sortie, ou la saison ("S3")
+base.execute("CREATE TABLE IF NOT EXISTS rappels_envoyes (cle TEXT, quoi TEXT, PRIMARY KEY (cle, quoi))")
 
 bot = discord.Client(intents=discord.Intents.default())
 tree = app_commands.CommandTree(bot)
@@ -75,9 +85,24 @@ async def charger_details(film):
     langue = film.get("original_language", "en")
     return await appeler_tmdb(f"{film['media_type']}/{film['id']}", {
         "language": "fr-FR",
-        "append_to_response": "credits,videos",
+        "append_to_response": "credits,videos,release_dates",
         "include_video_language": f"{langue},en",
     })
+
+
+# La date de sortie d'un film en France : au cinéma de préférence, sinon
+# en sortie limitée, sinon en ligne, et à défaut la date mondiale
+def date_sortie_film(details):
+    dates_fr = {}
+    for pays in details.get("release_dates", {}).get("results", []):
+        if pays["iso_3166_1"] == "FR":
+            for sortie in pays["release_dates"]:
+                # type 3 = cinéma, 2 = sortie limitée, 4 = en ligne
+                dates_fr.setdefault(sortie["type"], sortie["release_date"][:10])
+    for type_sortie in (3, 2, 4):
+        if type_sortie in dates_fr:
+            return dates_fr[type_sortie]
+    return details.get("release_date") or None
 
 
 # Choisit le trailer en VO le plus récent (officiel de préférence).
@@ -162,10 +187,15 @@ async def chercher_jeux(titre):
     jeux.sort(key=lambda j: j.get("total_rating_count", 0) + j.get("hypes", 0), reverse=True)
 
     for jeu in jeux:
-        jeu["title"] = jeu["name"]
-        jeu["type"] = "🎮 Jeu"
-        jeu["release_date"] = date_igdb(jeu.get("first_release_date"))
+        normaliser_jeu(jeu)
     return jeux[:5]
+
+
+# Donne à un jeu les mêmes noms de champs qu'aux films
+def normaliser_jeu(jeu):
+    jeu["title"] = jeu["name"]
+    jeu["type"] = "🎮 Jeu"
+    jeu["release_date"] = date_igdb(jeu.get("first_release_date"))
 
 
 # Renvoie l'identifiant YouTube du trailer le plus récent d'un jeu, ou None
@@ -202,7 +232,7 @@ async def image_trailer(cle):
 # Assemble une fiche, la même pour un film, une série ou un jeu :
 # titre et résumé avec l'affiche à droite, les infos, puis le trailer
 # (ou une image si pas de trailer), et enfin le menu "Pas le bon titre ?"
-async def assembler_fiche(titre, resume, affiche, lignes, image, cle_trailer, menu):
+async def assembler_fiche(titre, resume, affiche, lignes, image, cle_trailer, menu, suivre=None):
     haut = f"## {titre}\n{resume}"
     if affiche:
         carte = discord.ui.Container(discord.ui.Section(haut, accessory=discord.ui.Thumbnail(affiche)))
@@ -215,10 +245,18 @@ async def assembler_fiche(titre, resume, affiche, lignes, image, cle_trailer, me
         image = await image_trailer(cle_trailer)
     if image:
         carte.add_item(discord.ui.MediaGallery(discord.MediaGalleryItem(image)))
-    if cle_trailer:
-        carte.add_item(discord.ui.ActionRow(BoutonTrailer(cle_trailer)))
 
-    carte.add_item(discord.ui.ActionRow(menu))
+    # Les boutons : trailer et suivre, s'ils ont lieu d'être
+    boutons = []
+    if cle_trailer:
+        boutons.append(BoutonTrailer(cle_trailer))
+    if suivre:
+        boutons.append(suivre)
+    if boutons:
+        carte.add_item(discord.ui.ActionRow(*boutons))
+
+    if menu:
+        carte.add_item(discord.ui.ActionRow(menu))
 
     fiche = discord.ui.LayoutView(timeout=None)
     fiche.add_item(carte)
@@ -230,8 +268,12 @@ async def fiche_tmdb(film, films):
     details = await charger_details(film)
     equipe = details.get("credits", {})
 
-    # Type, date de sortie, note
-    lignes = [f"{film['type']} · 📅 {date_fr(film.get('release_date'))} · ⭐ {film.get('vote_average', 0):.1f}/10"]
+    # Type, date de sortie (en France pour un film), note
+    if film["media_type"] == "movie":
+        sortie = date_sortie_film(details)
+    else:
+        sortie = film.get("release_date")
+    lignes = [f"{film['type']} · 📅 {date_fr(sortie)} · ⭐ {film.get('vote_average', 0):.1f}/10"]
 
     # Durée et genres
     infos = []
@@ -280,6 +322,15 @@ async def fiche_tmdb(film, films):
     if film.get("backdrop_path"):
         image = f"https://image.tmdb.org/t/p/w780{film['backdrop_path']}"
 
+    # On peut suivre un film pas encore sorti, ou une série qui continue
+    if film["media_type"] == "movie":
+        a_suivre = not sortie or sortie > date.today().isoformat()
+    else:
+        a_suivre = details.get("status") in ("Returning Series", "In Production", "Planned")
+    suivre = None
+    if a_suivre:
+        suivre = BoutonSuivre(f"{film['media_type']}-{film['id']}", film["title"])
+
     return await assembler_fiche(
         film["title"],
         film.get("overview") or "Pas de résumé disponible.",
@@ -287,7 +338,8 @@ async def fiche_tmdb(film, films):
         lignes,
         image,
         trouver_trailer(details),
-        MenuChoix(films, fiche_tmdb),
+        MenuChoix(films, fiche_tmdb) if len(films) > 1 else None,
+        suivre,
     )
 
 
@@ -325,8 +377,14 @@ async def fiche_jeu(jeu, jeux):
     if jeu.get("screenshots"):
         image = f"https://images.igdb.com/igdb/image/upload/t_screenshot_big/{jeu['screenshots'][0]['image_id']}.jpg"
 
+    # On peut suivre un jeu pas encore sorti
+    suivre = None
+    if not jeu.get("release_date") or jeu["release_date"] > date.today().isoformat():
+        suivre = BoutonSuivre(f"game-{jeu['id']}", jeu["title"])
+
     return await assembler_fiche(
-        jeu["title"], resume, affiche, lignes, image, trailer_jeu(jeu), MenuChoix(jeux, fiche_jeu)
+        jeu["title"], resume, affiche, lignes, image, trailer_jeu(jeu),
+        MenuChoix(jeux, fiche_jeu) if len(jeux) > 1 else None, suivre
     )
 
 
@@ -334,6 +392,34 @@ async def fiche_jeu(jeu, jeux):
 class BoutonTrailer(discord.ui.Button):
     def __init__(self, cle):
         super().__init__(label="Voir le trailer", emoji="▶️", url=f"https://www.youtube.com/watch?v={cle}")
+
+
+# Le bouton pour suivre un titre : un clic pour suivre, un autre pour arrêter
+class BoutonSuivre(discord.ui.Button):
+    def __init__(self, cle, nom):
+        super().__init__(label="Suivre", emoji="🔔", style=discord.ButtonStyle.secondary)
+        self.cle = cle
+        self.nom = nom
+
+    async def callback(self, interaction: discord.Interaction):
+        utilisateur = interaction.user.id
+        deja = base.execute(
+            "SELECT 1 FROM suivis WHERE utilisateur = ? AND cle = ?", (utilisateur, self.cle)
+        ).fetchone()
+
+        if deja:
+            base.execute("DELETE FROM suivis WHERE utilisateur = ? AND cle = ?", (utilisateur, self.cle))
+            texte = f"🔕 Tu ne suis plus **{self.nom}**."
+        else:
+            base.execute(
+                "INSERT INTO suivis (utilisateur, cle, nom) VALUES (?, ?, ?)",
+                (utilisateur, self.cle, self.nom),
+            )
+            quand = "à chaque nouvelle saison" if self.cle.startswith("tv-") else "le jour de la sortie"
+            texte = f"🔔 Tu suis **{self.nom}** : je te mentionnerai dans <#{salon_trailers}> {quand}."
+        base.commit()
+        # Message visible seulement par la personne qui a cliqué
+        await interaction.response.send_message(texte, ephemeral=True)
 
 
 # Le menu "Pas le bon titre ?" en bas de la fiche.
@@ -548,7 +634,247 @@ async def avant_verification():
     await bot.wait_until_ready()
 
 
-# ---------- 6. Commandes ----------
+# ---------- 6. Prochainement ----------
+
+# Genres de séries qu'on écarte : documentaire, infos, télé-réalité, feuilleton, talk-show
+GENRES_ECARTES = "99|10763|10764|10766|10767"
+
+
+# Les films qui sortent au cinéma en France dans les 30 prochains jours
+async def films_du_mois(debut, fin):
+    donnees = await appeler_tmdb("discover/movie", {
+        "language": "fr-FR", "region": "FR", "with_release_type": "2|3",
+        "release_date.gte": debut, "release_date.lte": fin, "sort_by": "popularity.desc",
+    })
+
+    # La date affichée par TMDB est la date mondiale : on va chercher celle de France
+    async def avec_date_fr(film):
+        details = await appeler_tmdb(f"movie/{film['id']}", {"append_to_response": "release_dates"})
+        film["jour"] = date_sortie_film(details)
+        return film
+
+    films = await asyncio.gather(*(avec_date_fr(f) for f in donnees["results"][:15]))
+    films = [f for f in films if f["jour"] and debut <= f["jour"] <= fin][:8]
+    for film in films:
+        film["media_type"] = "movie"
+        film["type"] = "🎬 Film"
+    return films
+
+
+# Les séries dont une nouvelle saison commence dans les 30 prochains jours
+async def series_du_mois(debut, fin):
+    candidates = []
+    for page in (1, 2, 3):
+        donnees = await appeler_tmdb("discover/tv", {
+            "language": "fr-FR", "page": page, "without_genres": GENRES_ECARTES,
+            "air_date.gte": debut, "air_date.lte": fin, "sort_by": "popularity.desc",
+        })
+        candidates += donnees["results"]
+
+    # On garde celles dont le prochain épisode est un épisode 1
+    async def premiere(serie):
+        details = await appeler_tmdb(f"tv/{serie['id']}", {"language": "fr-FR"})
+        prochain = details.get("next_episode_to_air")
+        if prochain and prochain["episode_number"] == 1 and debut <= (prochain.get("air_date") or "") <= fin:
+            serie["jour"] = prochain["air_date"]
+            serie["saison"] = prochain["season_number"]
+            return serie
+        return None
+
+    series = await asyncio.gather(*(premiere(s) for s in candidates))
+    series = [s for s in series if s][:8]
+    for serie in series:
+        serie["media_type"] = "tv"
+        serie["type"] = "📺 Série"
+        serie["title"] = serie["name"]
+        serie["release_date"] = serie.get("first_air_date")
+    return series
+
+
+# Les jeux les plus attendus qui sortent dans les 30 prochains jours
+async def jeux_du_mois(debut, fin):
+    secondes = lambda jour: int(datetime.fromisoformat(jour).replace(tzinfo=timezone.utc).timestamp())
+    jeux = await appeler_igdb("games", (
+        f"fields {CHAMPS_JEU}; "
+        f"where first_release_date >= {secondes(debut)} & first_release_date < {secondes(fin) + 86400} "
+        f"& game_type = {TYPES_JEU}; sort hypes desc; limit 8;"
+    ))
+    for jeu in jeux:
+        normaliser_jeu(jeu)
+        jeu["jour"] = jeu["release_date"]
+    return jeux
+
+
+# Fabrique le message /prochainement : la liste du mois et un menu pour ouvrir une fiche
+async def creer_prochainement():
+    debut = date.today().isoformat()
+    fin = (date.today() + timedelta(days=30)).isoformat()
+    films, series, jeux = await asyncio.gather(
+        films_du_mois(debut, fin), series_du_mois(debut, fin), jeux_du_mois(debut, fin)
+    )
+
+    carte = discord.ui.Container(accent_colour=discord.Color.gold())
+    carte.add_item(discord.ui.TextDisplay(f"## 📅 Prochainement\nDu {date_fr(debut)} au {date_fr(fin)}"))
+
+    rubriques = [
+        ("🎬 Au cinéma", films, lambda f: ""),
+        ("📺 Nouvelles saisons", series, lambda s: f" · saison {s['saison']}"),
+        ("🎮 Jeux", jeux, lambda j: ""),
+    ]
+    tous = []
+    for titre, liste, suite in rubriques:
+        if not liste:
+            continue
+        liste.sort(key=lambda r: r["jour"])
+        lignes = [f"`{date_fr(r['jour'])[:5]}` **{r['title']}**{suite(r)}" for r in liste]
+        carte.add_item(discord.ui.TextDisplay(f"### {titre}\n" + "\n".join(lignes)))
+        tous += liste
+
+    if not tous:
+        carte.add_item(discord.ui.TextDisplay("Rien de prévu pour l'instant."))
+    else:
+        carte.add_item(discord.ui.ActionRow(MenuFicheDuMois(tous)))
+
+    vue = discord.ui.LayoutView(timeout=None)
+    vue.add_item(carte)
+    return vue
+
+
+# Le menu de /prochainement : choisir un titre poste sa fiche
+class MenuFicheDuMois(discord.ui.Select):
+    def __init__(self, resultats):
+        options = []
+        for i, r in enumerate(resultats[:25]):
+            options.append(discord.SelectOption(label=f"{r['type'][0]} {r['title']}"[:100], value=str(i)))
+        super().__init__(placeholder="Voir une fiche…", options=options)
+        self.resultats = resultats
+
+    async def callback(self, interaction: discord.Interaction):
+        await interaction.response.defer()
+        choix = self.resultats[int(self.values[0])]
+        fabrique = fiche_jeu if choix["type"] == "🎮 Jeu" else fiche_tmdb
+        await interaction.followup.send(view=await fabrique(choix, [choix]))
+
+
+# Chaque lundi à 9 h : poste la liste du mois dans le salon
+@tasks.loop(time=heure(9, 0, tzinfo=ZoneInfo("Europe/Paris")))
+async def recap_du_lundi():
+    if datetime.now(ZoneInfo("Europe/Paris")).weekday() != 0:
+        return
+    try:
+        await bot.get_channel(salon_trailers).send(view=await creer_prochainement())
+    except Exception as erreur:
+        print(f"Erreur du récap : {erreur}")
+
+
+@recap_du_lundi.before_loop
+async def avant_recap():
+    await bot.wait_until_ready()
+
+
+# ---------- 7. Rappels de sortie ----------
+
+# Cherche la prochaine sortie d'un titre suivi.
+# Renvoie (nom, date "AAAA-MM-JJ", quoi, texte), ou None
+async def prochaine_sortie(cle):
+    type_titre, ident = cle.split("-", 1)
+
+    if type_titre == "movie":
+        details = await appeler_tmdb(f"movie/{ident}", {"language": "fr-FR", "append_to_response": "release_dates"})
+        sortie = date_sortie_film(details)
+        if sortie:
+            return details["title"], sortie, sortie, "sortie au cinéma"
+
+    elif type_titre == "tv":
+        details = await appeler_tmdb(f"tv/{ident}", {"language": "fr-FR"})
+        # Le jour J, TMDB peut déjà classer l'épisode 1 en "dernier épisode diffusé"
+        for episode in (details.get("next_episode_to_air"), details.get("last_episode_to_air")):
+            if episode and episode["episode_number"] == 1 and episode.get("air_date"):
+                saison = episode["season_number"]
+                return details["name"], episode["air_date"], f"S{saison}", f"début de la saison {saison}"
+
+    elif type_titre == "game":
+        jeux = await appeler_igdb("games", f"fields name, first_release_date; where id = {int(ident)};")
+        if jeux and jeux[0].get("first_release_date"):
+            sortie = date_igdb(jeux[0]["first_release_date"])
+            return jeux[0]["name"], sortie, sortie, "sortie"
+
+    return None
+
+
+# Envoie le rappel d'un titre s'il sort aujourd'hui (ou ces 3 derniers jours,
+# au cas où le bot était éteint le jour J)
+async def rappeler(salon, cle):
+    sortie = await prochaine_sortie(cle)
+    if not sortie:
+        return
+    nom, jour, quoi, texte = sortie
+
+    aujourd_hui = date.today()
+    if not aujourd_hui - timedelta(days=3) <= date.fromisoformat(jour) <= aujourd_hui:
+        return
+    if base.execute("SELECT 1 FROM rappels_envoyes WHERE cle = ? AND quoi = ?", (cle, quoi)).fetchone():
+        return
+
+    personnes = base.execute("SELECT utilisateur FROM suivis WHERE cle = ?", (cle,)).fetchall()
+    mentions = " ".join(f"<@{p[0]}>" for p in personnes)
+    quand = "aujourd'hui" if jour == aujourd_hui.isoformat() else f"le {date_fr(jour)}"
+    await salon.send(f"🔔 **{nom}** : {texte} {quand} ! {mentions}")
+
+    base.execute("INSERT INTO rappels_envoyes (cle, quoi) VALUES (?, ?)", (cle, quoi))
+    # Un film ou un jeu ne sort qu'une fois : on arrête de le suivre
+    if not cle.startswith("tv-"):
+        base.execute("DELETE FROM suivis WHERE cle = ?", (cle,))
+    base.commit()
+
+
+# Chaque jour à 9 h (heure de Paris) : vérifie les titres suivis
+@tasks.loop(time=heure(9, 0, tzinfo=ZoneInfo("Europe/Paris")))
+async def envoyer_rappels():
+    salon = bot.get_channel(salon_trailers)
+    cles = base.execute("SELECT DISTINCT cle FROM suivis").fetchall()
+    for (cle,) in cles:
+        try:
+            await rappeler(salon, cle)
+        except Exception as erreur:
+            print(f"Erreur de rappel pour {cle} : {erreur}")
+
+
+@envoyer_rappels.before_loop
+async def avant_rappels():
+    await bot.wait_until_ready()
+
+
+# Le menu de /suivis pour arrêter de suivre des titres
+class MenuNePlusSuivre(discord.ui.Select):
+    def __init__(self, suivis):
+        options = [discord.SelectOption(label=nom[:100], value=cle) for cle, nom in suivis[:25]]
+        super().__init__(placeholder="Ne plus suivre…", options=options, max_values=len(options))
+
+    async def callback(self, interaction: discord.Interaction):
+        for cle in self.values:
+            base.execute("DELETE FROM suivis WHERE utilisateur = ? AND cle = ?", (interaction.user.id, cle))
+        base.commit()
+        texte, vue = liste_suivis(interaction.user.id)
+        await interaction.response.edit_message(content=texte, view=vue)
+
+
+# Le texte et le menu de /suivis pour une personne
+def liste_suivis(utilisateur):
+    suivis = base.execute(
+        "SELECT cle, nom FROM suivis WHERE utilisateur = ? ORDER BY nom", (utilisateur,)
+    ).fetchall()
+    if not suivis:
+        return "Tu ne suis aucun titre. Clique sur 🔔 Suivre sur une fiche pour en ajouter.", None
+
+    emojis = {"movie": "🎬", "tv": "📺", "game": "🎮"}
+    lignes = [f"{emojis[cle.split('-')[0]]} {nom}" for cle, nom in suivis]
+    vue = discord.ui.View()
+    vue.add_item(MenuNePlusSuivre(suivis))
+    return "**Tes titres suivis :**\n" + "\n".join(lignes), vue
+
+
+# ---------- 8. Commandes ----------
 
 # Répond avec la fiche du premier résultat, ou un message s'il n'y en a pas
 async def repondre(interaction, resultats, fabrique, titre):
@@ -556,6 +882,21 @@ async def repondre(interaction, resultats, fabrique, titre):
         await interaction.followup.send(f"Aucun résultat pour « {titre} ».")
         return
     await interaction.followup.send(view=await fabrique(resultats[0], resultats))
+
+
+@tree.command(name="prochainement", description="Les sorties des 30 prochains jours")
+async def prochainement(interaction: discord.Interaction):
+    await interaction.response.defer()
+    await interaction.followup.send(view=await creer_prochainement())
+
+
+@tree.command(name="suivis", description="Affiche les titres que tu suis")
+async def suivis(interaction: discord.Interaction):
+    texte, vue = liste_suivis(interaction.user.id)
+    if vue:
+        await interaction.response.send_message(texte, view=vue, ephemeral=True)
+    else:
+        await interaction.response.send_message(texte, ephemeral=True)
 
 
 @tree.command(name="ping", description="Teste si le bot répond")
@@ -581,13 +922,15 @@ async def jeu(interaction: discord.Interaction, titre: str):
     await repondre(interaction, await chercher_jeux(titre), fiche_jeu, titre)
 
 
-# ---------- 7. Démarrage ----------
+# ---------- 9. Démarrage ----------
 
 # Envoie la liste des commandes à Discord
 @bot.event
 async def setup_hook():
     await tree.sync()
     verifier_trailers.start()
+    envoyer_rappels.start()
+    recap_du_lundi.start()
 
 
 @bot.event
