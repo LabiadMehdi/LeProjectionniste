@@ -66,18 +66,20 @@ async def appeler_tmdb(chemin, params):
 async def chercher_tmdb(type_titre, titre):
     donnees = await appeler_tmdb(f"search/{type_titre}", {"query": titre, "language": "fr-FR"})
 
-    resultats = []
-    for r in donnees["results"][:5]:
-        r["media_type"] = type_titre
-        if type_titre == "movie":
-            r["type"] = "🎬 Film"
-        else:
-            # On donne aux séries les mêmes noms de champs qu'aux films
-            r["type"] = "📺 Série"
-            r["title"] = r["name"]
-            r["release_date"] = r.get("first_air_date")
-        resultats.append(r)
-    return resultats
+    return [normaliser_tmdb(r, type_titre) for r in donnees["results"][:5]]
+
+
+# Ajoute à un film ou une série les champs communs : type, titre, date
+def normaliser_tmdb(r, type_titre):
+    r["media_type"] = type_titre
+    if type_titre == "movie":
+        r["type"] = "🎬 Film"
+    else:
+        # On donne aux séries les mêmes noms de champs qu'aux films
+        r["type"] = "📺 Série"
+        r["title"] = r["name"]
+        r["release_date"] = r.get("first_air_date")
+    return r
 
 
 # Récupère la fiche complète d'un film ou d'une série, avec casting et vidéos
@@ -193,9 +195,27 @@ async def chercher_jeux(titre):
 
 # Donne à un jeu les mêmes noms de champs qu'aux films
 def normaliser_jeu(jeu):
+    jeu["media_type"] = "game"
     jeu["title"] = jeu["name"]
     jeu["type"] = "🎮 Jeu"
     jeu["release_date"] = date_igdb(jeu.get("first_release_date"))
+    return jeu
+
+
+# Recharge un titre à partir de sa clé ("movie-123", "tv-456" ou "game-789").
+# Sert aux boutons et menus, qui ne retiennent que cette clé
+async def charger_titre(cle):
+    type_titre, ident = cle.split("-", 1)
+    if type_titre == "game":
+        jeux = await appeler_igdb("games", f"fields {CHAMPS_JEU}; where id = {int(ident)};")
+        return normaliser_jeu(jeux[0])
+    details = await appeler_tmdb(f"{type_titre}/{ident}", {"language": "fr-FR"})
+    return normaliser_tmdb(details, type_titre)
+
+
+# La clé d'un titre : "movie-123", "tv-456" ou "game-789"
+def cle_de(titre):
+    return f"{titre['media_type']}-{titre['id']}"
 
 
 # Renvoie l'identifiant YouTube du trailer le plus récent d'un jeu, ou None
@@ -264,8 +284,26 @@ async def assembler_fiche(titre, resume, affiche, lignes, image, cle_trailer, me
     return fiche
 
 
+# Les lignes du menu "Pas le bon titre ?" : le texte affiché et la clé du titre
+def options_menu(resultats):
+    options = []
+    for r in resultats[:25]:
+        annee = (r.get("release_date") or "?")[:4]
+        nom = f"{r['type'][0]} {r['title']} ({annee})"
+        options.append(discord.SelectOption(label=nom[:100], value=cle_de(r)))
+    return options
+
+
+# La fiche d'un titre, quel que soit son type.
+# "options" : les lignes du menu "Pas le bon titre ?" (ou None pour pas de menu)
+async def creer_fiche(titre, options=None):
+    if titre["media_type"] == "game":
+        return await fiche_jeu(titre, options)
+    return await fiche_tmdb(titre, options)
+
+
 # La fiche d'un film ou d'une série
-async def fiche_tmdb(film, films):
+async def fiche_tmdb(film, options):
     details = await charger_details(film)
     equipe = details.get("credits", {})
 
@@ -330,7 +368,7 @@ async def fiche_tmdb(film, films):
         a_suivre = details.get("status") in ("Returning Series", "In Production", "Planned")
     suivre = None
     if a_suivre:
-        suivre = BoutonSuivre(f"{film['media_type']}-{film['id']}", film["title"])
+        suivre = BoutonSuivre(cle_de(film))
 
     return await assembler_fiche(
         film["title"],
@@ -339,14 +377,14 @@ async def fiche_tmdb(film, films):
         lignes,
         image,
         trouver_trailer(details),
-        MenuChoix(films, fiche_tmdb) if len(films) > 1 else None,
+        MenuChoix(options) if options and len(options) > 1 else None,
         suivre,
-        BoutonSimilaires(film),
+        BoutonSimilaires(cle_de(film)),
     )
 
 
 # La fiche d'un jeu
-async def fiche_jeu(jeu, jeux):
+async def fiche_jeu(jeu, options):
     ligne = f"🎮 Jeu · 📅 {date_fr(jeu.get('release_date'))}"
     if jeu.get("total_rating"):
         ligne += f" · ⭐ {jeu['total_rating'] / 10:.1f}/10"
@@ -382,11 +420,12 @@ async def fiche_jeu(jeu, jeux):
     # On peut suivre un jeu pas encore sorti
     suivre = None
     if not jeu.get("release_date") or jeu["release_date"] > date.today().isoformat():
-        suivre = BoutonSuivre(f"game-{jeu['id']}", jeu["title"])
+        suivre = BoutonSuivre(cle_de(jeu))
 
     return await assembler_fiche(
         jeu["title"], resume, affiche, lignes, image, trailer_jeu(jeu),
-        MenuChoix(jeux, fiche_jeu) if len(jeux) > 1 else None, suivre, BoutonSimilaires(jeu)
+        MenuChoix(options) if options and len(options) > 1 else None, suivre,
+        BoutonSimilaires(cle_de(jeu))
     )
 
 
@@ -396,37 +435,48 @@ class BoutonTrailer(discord.ui.Button):
         super().__init__(label="Voir le trailer", emoji="▶️", url=f"https://www.youtube.com/watch?v={cle}")
 
 
+# Les boutons et menus ci-dessous sont "dynamiques" : leur identifiant Discord
+# (custom_id) contient tout ce dont ils ont besoin, par exemple "suivre:movie-123".
+# Le bot peut donc y répondre même après un redémarrage.
+
 # Le bouton pour suivre un titre : un clic pour suivre, un autre pour arrêter
-class BoutonSuivre(discord.ui.Button):
-    def __init__(self, cle, nom):
-        super().__init__(label="Suivre", emoji="🔔", style=discord.ButtonStyle.secondary)
+class BoutonSuivre(discord.ui.DynamicItem[discord.ui.Button], template=r"suivre:(?P<cle>[a-z]+-\d+)"):
+    def __init__(self, cle):
+        super().__init__(discord.ui.Button(
+            label="Suivre", emoji="🔔", style=discord.ButtonStyle.secondary, custom_id=f"suivre:{cle}"
+        ))
         self.cle = cle
-        self.nom = nom
+
+    # Recrée le bouton à partir de son identifiant, quand quelqu'un clique
+    @classmethod
+    async def from_custom_id(cls, interaction, item, match):
+        return cls(match["cle"])
 
     async def callback(self, interaction: discord.Interaction):
+        # Réponse visible seulement par la personne qui a cliqué
+        await interaction.response.defer(ephemeral=True, thinking=True)
         utilisateur = interaction.user.id
-        deja = base.execute(
-            "SELECT 1 FROM suivis WHERE utilisateur = ? AND cle = ?", (utilisateur, self.cle)
+        ligne = base.execute(
+            "SELECT nom FROM suivis WHERE utilisateur = ? AND cle = ?", (utilisateur, self.cle)
         ).fetchone()
 
-        if deja:
+        if ligne:
             base.execute("DELETE FROM suivis WHERE utilisateur = ? AND cle = ?", (utilisateur, self.cle))
-            texte = f"🔕 Tu ne suis plus **{self.nom}**."
+            texte = f"🔕 Tu ne suis plus **{ligne[0]}**."
         else:
+            nom = (await charger_titre(self.cle))["title"]
             base.execute(
-                "INSERT INTO suivis (utilisateur, cle, nom) VALUES (?, ?, ?)",
-                (utilisateur, self.cle, self.nom),
+                "INSERT INTO suivis (utilisateur, cle, nom) VALUES (?, ?, ?)", (utilisateur, self.cle, nom)
             )
             quand = "à chaque nouvelle saison" if self.cle.startswith("tv-") else "le jour de la sortie"
-            texte = f"🔔 Tu suis **{self.nom}** : je te mentionnerai dans <#{salon_trailers}> {quand}."
+            texte = f"🔔 Tu suis **{nom}** : je te mentionnerai dans <#{salon_trailers}> {quand}."
         base.commit()
-        # Message visible seulement par la personne qui a cliqué
-        await interaction.response.send_message(texte, ephemeral=True)
+        await interaction.followup.send(texte, ephemeral=True)
 
 
 # Trouve jusqu'à 8 titres similaires à un film, une série ou un jeu
 async def chercher_similaires(titre):
-    if titre["type"] == "🎮 Jeu":
+    if titre["media_type"] == "game":
         jeu = await appeler_igdb("games", f"fields similar_games; where id = {titre['id']};")
         ids = jeu[0].get("similar_games", []) if jeu else []
         if not ids:
@@ -448,28 +498,27 @@ async def chercher_similaires(titre):
         resultats = donnees.get("results", [])
         if resultats:
             break
-    for r in resultats:
-        r["media_type"] = type_titre
-        if type_titre == "movie":
-            r["type"] = "🎬 Film"
-        else:
-            r["type"] = "📺 Série"
-            r["title"] = r["name"]
-            r["release_date"] = r.get("first_air_date")
-    return resultats[:8]
+    return [normaliser_tmdb(r, type_titre) for r in resultats[:8]]
 
 
 # Le bouton qui poste la liste des titres similaires
-class BoutonSimilaires(discord.ui.Button):
-    def __init__(self, titre):
-        super().__init__(label="Similaires", emoji="🔍", style=discord.ButtonStyle.secondary)
-        self.titre = titre
+class BoutonSimilaires(discord.ui.DynamicItem[discord.ui.Button], template=r"similaires:(?P<cle>[a-z]+-\d+)"):
+    def __init__(self, cle):
+        super().__init__(discord.ui.Button(
+            label="Similaires", emoji="🔍", style=discord.ButtonStyle.secondary, custom_id=f"similaires:{cle}"
+        ))
+        self.cle = cle
+
+    @classmethod
+    async def from_custom_id(cls, interaction, item, match):
+        return cls(match["cle"])
 
     async def callback(self, interaction: discord.Interaction):
         await interaction.response.defer()
-        similaires = await chercher_similaires(self.titre)
+        titre = await charger_titre(self.cle)
+        similaires = await chercher_similaires(titre)
         if not similaires:
-            await interaction.followup.send(f"Pas de titre similaire trouvé pour **{self.titre['title']}**.", ephemeral=True)
+            await interaction.followup.send(f"Pas de titre similaire trouvé pour **{titre['title']}**.", ephemeral=True)
             return
 
         lignes = []
@@ -482,7 +531,7 @@ class BoutonSimilaires(discord.ui.Button):
 
         carte = discord.ui.Container(accent_colour=discord.Color.gold())
         carte.add_item(discord.ui.TextDisplay(
-            f"## 🔍 Si tu as aimé {self.titre['title']}\n" + "\n".join(lignes)
+            f"## 🔍 Si tu as aimé {titre['title']}\n" + "\n".join(lignes)
         ))
         carte.add_item(discord.ui.ActionRow(MenuVoirFiche(similaires)))
         vue = discord.ui.LayoutView(timeout=None)
@@ -490,26 +539,22 @@ class BoutonSimilaires(discord.ui.Button):
         await interaction.followup.send(view=vue)
 
 
-# Le menu "Pas le bon titre ?" en bas de la fiche.
-# "fabrique" est la fonction qui crée la fiche (fiche_tmdb ou fiche_jeu)
-class MenuChoix(discord.ui.Select):
-    def __init__(self, resultats, fabrique):
-        options = []
-        for i, r in enumerate(resultats):
-            annee = (r.get("release_date") or "?")[:4]
-            nom = f"{r['type'][0]} {r['title']} ({annee})"
-            options.append(discord.SelectOption(label=nom[:100], value=str(i)))
+# Le menu "Pas le bon titre ?" en bas de la fiche : chaque ligne porte la clé d'un titre
+class MenuChoix(discord.ui.DynamicItem[discord.ui.Select], template=r"choix"):
+    def __init__(self, options):
+        super().__init__(discord.ui.Select(placeholder="Pas le bon titre ?", options=options, custom_id="choix"))
 
-        super().__init__(placeholder="Pas le bon titre ?", options=options)
-        self.resultats = resultats
-        self.fabrique = fabrique
+    # Recrée le menu à partir du message, avec les mêmes lignes
+    @classmethod
+    async def from_custom_id(cls, interaction, item, match):
+        return cls(item.options)
 
     # Appelée quand quelqu'un choisit une ligne du menu
     async def callback(self, interaction: discord.Interaction):
         # On prévient Discord qu'on travaille, la fiche peut prendre quelques secondes
         await interaction.response.defer()
-        choix = self.resultats[int(self.values[0])]
-        fiche = await self.fabrique(choix, self.resultats)
+        titre = await charger_titre(self.item.values[0])
+        fiche = await creer_fiche(titre, self.item.options)
         await interaction.edit_original_response(view=fiche)
 
 
@@ -819,19 +864,26 @@ async def creer_prochainement():
 
 
 # Le menu "Voir une fiche…" (prochainement, similaires) : choisir un titre poste sa fiche
-class MenuVoirFiche(discord.ui.Select):
-    def __init__(self, resultats):
-        options = []
-        for i, r in enumerate(resultats[:25]):
-            options.append(discord.SelectOption(label=f"{r['type'][0]} {r['title']}"[:100], value=str(i)))
-        super().__init__(placeholder="Voir une fiche…", options=options)
-        self.resultats = resultats
+class MenuVoirFiche(discord.ui.DynamicItem[discord.ui.Select], template=r"voir"):
+    # "contenu" : une liste de titres, ou directement les lignes du menu
+    def __init__(self, contenu):
+        if contenu and isinstance(contenu[0], discord.SelectOption):
+            options = contenu
+        else:
+            options = [
+                discord.SelectOption(label=f"{r['type'][0]} {r['title']}"[:100], value=cle_de(r))
+                for r in contenu[:25]
+            ]
+        super().__init__(discord.ui.Select(placeholder="Voir une fiche…", options=options, custom_id="voir"))
+
+    @classmethod
+    async def from_custom_id(cls, interaction, item, match):
+        return cls(item.options)
 
     async def callback(self, interaction: discord.Interaction):
         await interaction.response.defer()
-        choix = self.resultats[int(self.values[0])]
-        fabrique = fiche_jeu if choix["type"] == "🎮 Jeu" else fiche_tmdb
-        await interaction.followup.send(view=await fabrique(choix, [choix]))
+        titre = await charger_titre(self.item.values[0])
+        await interaction.followup.send(view=await creer_fiche(titre))
 
 
 # Chaque lundi à 9 h : poste la liste du mois dans le salon
@@ -924,13 +976,23 @@ async def avant_rappels():
 
 
 # Le menu de /suivis pour arrêter de suivre des titres
-class MenuNePlusSuivre(discord.ui.Select):
-    def __init__(self, suivis):
-        options = [discord.SelectOption(label=nom[:100], value=cle) for cle, nom in suivis[:25]]
-        super().__init__(placeholder="Ne plus suivre…", options=options, max_values=len(options))
+class MenuNePlusSuivre(discord.ui.DynamicItem[discord.ui.Select], template=r"neplussuivre"):
+    # "contenu" : les lignes (cle, nom) de la base, ou directement les lignes du menu
+    def __init__(self, contenu):
+        if contenu and isinstance(contenu[0], discord.SelectOption):
+            options = contenu
+        else:
+            options = [discord.SelectOption(label=nom[:100], value=cle) for cle, nom in contenu[:25]]
+        super().__init__(discord.ui.Select(
+            placeholder="Ne plus suivre…", options=options, max_values=len(options), custom_id="neplussuivre"
+        ))
+
+    @classmethod
+    async def from_custom_id(cls, interaction, item, match):
+        return cls(item.options)
 
     async def callback(self, interaction: discord.Interaction):
-        for cle in self.values:
+        for cle in self.item.values:
             base.execute("DELETE FROM suivis WHERE utilisateur = ? AND cle = ?", (interaction.user.id, cle))
         base.commit()
         texte, vue = liste_suivis(interaction.user.id)
@@ -955,11 +1017,11 @@ def liste_suivis(utilisateur):
 # ---------- 8. Commandes ----------
 
 # Répond avec la fiche du premier résultat, ou un message s'il n'y en a pas
-async def repondre(interaction, resultats, fabrique, titre):
+async def repondre(interaction, resultats, titre):
     if not resultats:
         await interaction.followup.send(f"Aucun résultat pour « {titre} ».")
         return
-    await interaction.followup.send(view=await fabrique(resultats[0], resultats))
+    await interaction.followup.send(view=await creer_fiche(resultats[0], options_menu(resultats)))
 
 
 @tree.command(name="prochainement", description="Les sorties des 30 prochains jours")
@@ -985,19 +1047,19 @@ async def ping(interaction: discord.Interaction):
 @tree.command(name="film", description="Donne la fiche d'un film")
 async def film(interaction: discord.Interaction, titre: str):
     await interaction.response.defer()
-    await repondre(interaction, await chercher_tmdb("movie", titre), fiche_tmdb, titre)
+    await repondre(interaction, await chercher_tmdb("movie", titre), titre)
 
 
 @tree.command(name="serie", description="Donne la fiche d'une série et ses prochains épisodes")
 async def serie(interaction: discord.Interaction, titre: str):
     await interaction.response.defer()
-    await repondre(interaction, await chercher_tmdb("tv", titre), fiche_tmdb, titre)
+    await repondre(interaction, await chercher_tmdb("tv", titre), titre)
 
 
 @tree.command(name="jeu", description="Donne la fiche d'un jeu vidéo")
 async def jeu(interaction: discord.Interaction, titre: str):
     await interaction.response.defer()
-    await repondre(interaction, await chercher_jeux(titre), fiche_jeu, titre)
+    await repondre(interaction, await chercher_jeux(titre), titre)
 
 
 # ---------- 9. Démarrage ----------
@@ -1005,6 +1067,8 @@ async def jeu(interaction: discord.Interaction, titre: str):
 # Envoie la liste des commandes à Discord
 @bot.event
 async def setup_hook():
+    # Les boutons et menus qui doivent marcher même après un redémarrage
+    bot.add_dynamic_items(MenuChoix, MenuVoirFiche, MenuNePlusSuivre, BoutonSuivre, BoutonSimilaires)
     await tree.sync()
     verifier_trailers.start()
     envoyer_rappels.start()

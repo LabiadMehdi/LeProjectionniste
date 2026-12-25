@@ -1,0 +1,18 @@
+# Service systemd : lance le bot au démarrage du serveur
+# et le relance tout seul s'il s'arrête.
+[Unit]
+Description=LeProjectionniste (bot Discord)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=bot
+WorkingDirectory=/home/bot/LeProjectionniste
+ExecStart=/home/bot/LeProjectionniste/.venv/bin/python bot.py
+Restart=always
+RestartSec=10
+# Affiche les print() tout de suite dans les journaux
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=multi-user.target

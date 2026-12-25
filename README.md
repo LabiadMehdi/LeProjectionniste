@@ -29,3 +29,5 @@ des films, séries et jeux.
 ## Technique
 Python, discord.py, SQLite, API TMDB (films, séries et leurs trailers),
 IGDB (jeux)
+
+Installation sur un serveur : voir `DEPLOIEMENT.md`.
