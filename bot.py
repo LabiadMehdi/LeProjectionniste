@@ -1,5 +1,5 @@
 import os
-
+from datetime import date
 import aiohttp
 import discord
 from discord import app_commands
@@ -86,6 +86,30 @@ class MenuFilms(discord.ui.Select):
         await interaction.response.edit_message(embed=creer_carte(film))
 
 
+# Déduit le rythme à partir des dates des épisodes
+def trouver_rythme(episodes):
+    dates = []
+    for episode in episodes:
+        if episode.get("air_date"):
+            dates.append(episode["air_date"])
+
+    if len(dates) < 2:
+        return "Inconnu"
+
+    jours = sorted(set(dates))
+    if len(jours) == 1:
+        return "Tout d'un coup"
+
+    ecarts = []
+    for i in range(1, len(jours)):
+        ecart = date.fromisoformat(jours[i]) - date.fromisoformat(jours[i - 1])
+        ecarts.append(ecart.days)
+
+    if ecarts.count(7) > len(ecarts) / 2:
+        return "Chaque semaine"
+    return "Irrégulier"
+
+
 # ---------- 4. Commandes ----------
 
 @tree.command(name="ping", description="Teste si le bot répond")
@@ -119,16 +143,25 @@ async def serie(interaction: discord.Interaction, titre: str):
     id_serie = recherche["results"][0]["id"]
     fiche = await appeler_tmdb(f"tv/{id_serie}", {"language": "fr-FR"})
 
-    prochain = fiche.get("next_episode_to_air")
-    if prochain:
-        texte = f"S{prochain['season_number']}E{prochain['episode_number']} le {prochain['air_date']}"
-    else:
-        texte = "Aucun annoncé"
-
-    carte = discord.Embed(title=fiche["name"], color=discord.Color.gold())
+    carte = discord.Embed(
+        title=fiche["name"],
+        description=fiche.get("overview") or "Pas de résumé disponible.",
+        color=discord.Color.gold(),
+    )
     carte.add_field(name="Saisons", value=fiche["number_of_seasons"])
     carte.add_field(name="Épisodes", value=fiche["number_of_episodes"])
-    carte.add_field(name="Prochain épisode", value=texte)
+
+    # Seulement si un épisode est prévu
+    prochain = fiche.get("next_episode_to_air")
+    if prochain:
+        numero = prochain["season_number"]
+        texte = f"S{numero}E{prochain['episode_number']} le {prochain['air_date']}"
+        carte.add_field(name="Prochain épisode", value=texte)
+
+        # Troisième demande : les épisodes de cette saison
+        saison = await appeler_tmdb(f"tv/{id_serie}/season/{numero}", {"language": "fr-FR"})
+        carte.add_field(name="Rythme", value=trouver_rythme(saison["episodes"]))
+
     if fiche.get("poster_path"):
         carte.set_thumbnail(url=f"https://image.tmdb.org/t/p/w342{fiche['poster_path']}")
 
