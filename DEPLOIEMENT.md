@@ -25,9 +25,12 @@ Puis vérifie que `ssh ubuntu@IP_DU_SERVEUR` ne demande plus le mot de passe.
 **Seulement si c'est le cas**, interdis la connexion par mot de passe :
 
 ```
-echo "PasswordAuthentication no" | sudo tee /etc/ssh/sshd_config.d/99-pas-de-mot-de-passe.conf
+echo "PasswordAuthentication no" | sudo tee /etc/ssh/sshd_config.d/00-pas-de-mot-de-passe.conf
 sudo systemctl restart ssh
 ```
+
+Le nom commence par `00` pour passer avant le fichier `50-cloud-init.conf`
+d'OVH, qui autorise les mots de passe.
 
 Garde le terminal déjà connecté ouvert, et vérifie dans un nouveau terminal
 que `ssh ubuntu@IP_DU_SERVEUR` marche toujours avant de le fermer.
